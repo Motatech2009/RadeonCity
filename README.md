@@ -2,10 +2,16 @@
 
 Launcher experimental para Windows x64 com perfis gráficos para AMD Radeon, desenvolvido com foco na RX 7600 de 8 GB. A meta de desempenho é 30 FPS renderizados, com Frame Gen desligado. O desempenho varia conforme a cena, o driver e a VRAM disponível.
 
+## Downloads
+
+- [Radeon City 0.6.0](https://github.com/Motatech2009/RadeonCity/releases/tag/v0.6.0) · [Baixar ZIP para Windows x64](https://github.com/Motatech2009/RadeonCity/releases/download/v0.6.0/RadeonCity_0.6.0_RX7600.zip)
+- [Histórico 0.1.0, 0.1.1 e 0.2.0](https://github.com/Motatech2009/RadeonCity/releases/tag/historico-0.1-0.2)
+- [Todos os releases publicados](https://github.com/Motatech2009/RadeonCity/releases)
+
 ## Instalação
 
 1. Escolha a versão e confira a base compatível na tabela.
-2. Em [Releases](../../releases), baixe o ZIP correspondente quando o pacote estiver disponível. Extraia todo o conteúdo em uma pasta própria.
+2. Em [Releases](https://github.com/Motatech2009/RadeonCity/releases), baixe o ZIP correspondente quando o pacote estiver disponível. Extraia todo o conteúdo em uma pasta própria.
 3. Abra `RadeonCity.exe` e selecione as pastas de uma instalação compatível do Sherex AMD ou do VODKA e do jogo que você já tem. Siga o `LEIA-ME.md` que acompanha o ZIP.
 4. Na 0.6.0, escolha **Cidade · Meta de 30 FPS** para medir desempenho ou **Cidade · Texturas próximas** para priorizar o detalhe perto da câmera quando houver VRAM disponível.
 
