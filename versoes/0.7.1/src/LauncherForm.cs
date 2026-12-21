@@ -1,0 +1,372 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace RadeonCity
+{
+    internal static class Program
+    {
+        [STAThread]
+        public static void Main()
+        {
+            using (var single = new Mutex(false, @"Local\RadeonCityLauncher"))
+            {
+                bool owns;
+                try { owns = single.WaitOne(0); }
+                catch (AbandonedMutexException) { owns = true; }
+                if (!owns)
+                {
+                    MessageBox.Show("O Radeon City já está aberto.", "Radeon City");
+                    return;
+                }
+                try
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    var hardware = RadeonHardware.Detect();
+                    Application.Run(new LauncherForm(new Installation(hardware), hardware));
+                }
+                finally { single.ReleaseMutex(); }
+            }
+        }
+    }
+
+    internal sealed partial class LauncherForm : LauncherWindow
+    {
+        private readonly Installation installation;
+        private readonly LauncherToolsPage toolsPage;
+        private readonly RadeonHardware hardware;
+        private readonly TextBox runtimePath, gamePath;
+        private readonly Button chooseRuntime, chooseGame, play, measure, openLogs, editGraphics;
+        private readonly ComboBox presets, runtime;
+        private readonly CheckBox limit, keyboard, rtOff, fastPipelines, adaptive30, submitAhead, pacedCompaction, profileGpu, compactBackoff, standardAmd;
+        private readonly Label description, profileHint, metrics, renderInfo, startup, result, status;
+        private readonly System.Windows.Forms.Timer timer;
+        private GameSession session;
+        private DateTime? benchmarkStart;
+        private DateTime benchmarkEnd;
+        private TelemetryView lastView;
+        private bool benchmarkReported;
+        private bool launching;
+
+        private Preset ActivePreset { get { return presets.SelectedItem as Preset; } }
+        private string ActiveProfile { get { return presets.SelectedItem.ToString(); } }
+        private RuntimeVariant SelectedRuntime { get { return (RuntimeVariant)runtime.SelectedIndex; } }
+        private GraphicsOptions CurrentGraphics
+        {
+            get {
+                var preset = ActivePreset;
+                return preset == null ? installation.Preferences.CustomGraphics : GraphicsOptions.FromPreset(preset);
+            }
+        }
+
+        private void UpdateProfileDescription()
+        {
+            var graphics = CurrentGraphics;
+            description.Text = graphics.Summary + Environment.NewLine + "Detalhe " + graphics.DrawPercent + "% · Pedestres " +
+                graphics.CrowdPercent + "% · Tráfego " + graphics.TrafficPercent + "%";
+            string hint = ActivePreset == Preset.All[Preset.City30Index] || ActivePreset == Preset.All[Preset.CityTextureIndex] ? ActivePreset.Description :
+                "Abra Ajustar gráficos para personalizar este perfil.";
+            if (graphics.Upscaler == "fsr" && graphics.Scale == "1.0")
+                hint = "Escala de 100% solicitada. Confira a resolução efetiva em Desempenho.";
+            profileHint.Text = runtime.SelectedItem + "  ·  " + hint;
+        }
+
+        private void EditGraphics()
+        {
+            using (var editor = new GraphicsForm(CurrentGraphics, SelectedRuntime,
+                VramReference.ReadLatest(Installation.Logs, gamePath.Text.Trim()), hardware != null && !hardware.SmallCard,
+                sherexNearTextures: SelectedRuntime == RuntimeVariant.Official &&
+                    Installation.FindSherexVersion(runtimePath.Text.Trim()) == Installation.Sherex2528Version))
+            {
+                if (editor.ShowDialog(this) != DialogResult.OK) return;
+                installation.Preferences.CustomGraphics = editor.Value;
+                if (presets.Items.Count == Preset.All.Length) presets.Items.Add("Personalizado");
+                presets.SelectedIndex = Preset.All.Length;
+                UpdateProfileDescription();
+                RefreshControls();
+                try { SavePreferences(); }
+                catch (IOException ex) { SetStatus("Perfil aplicado nesta janela. Falha ao salvar: " + ex.Message, true); }
+                catch (UnauthorizedAccessException ex) { SetStatus("Perfil aplicado nesta janela. Falha ao salvar: " + ex.Message, true); }
+            }
+        }
+
+        private void Choose(TextBox field)
+        {
+            using (var dialog = new FolderBrowserDialog { ShowNewFolderButton = false, Description = field.AccessibleName })
+            {
+                if (Directory.Exists(field.Text)) dialog.SelectedPath = field.Text;
+                if (dialog.ShowDialog(this) == DialogResult.OK) field.Text = dialog.SelectedPath;
+            }
+        }
+
+        private void RefreshControls(bool updateStatus = true)
+        {
+            bool idle = session == null;
+            toolsPage.SetAvailable(idle);
+            bool radeon = SelectedRuntime == RuntimeVariant.RadeonCity;
+            bool dense = radeon && CurrentGraphics.DenseCity;
+            chooseRuntime.Enabled = chooseGame.Enabled = runtimePath.Enabled = gamePath.Enabled = idle;
+            presets.Enabled = runtime.Enabled = limit.Enabled = rtOff.Enabled = keyboard.Enabled = editGraphics.Enabled = idle;
+            fastPipelines.Enabled = idle && radeon;
+            pacedCompaction.Enabled = fastPipelines.Enabled && !dense;
+            bool rx7600Dense = dense && hardware != null && hardware.Rx7600Class;
+            compactBackoff.Enabled = idle && rx7600Dense && !standardAmd.Checked;
+            standardAmd.Enabled = idle && rx7600Dense;
+            adaptive30.Enabled = fastPipelines.Enabled && limit.Checked && !dense;
+            submitAhead.Enabled = idle && radeon && !dense;
+            profileGpu.Enabled = idle && radeon;
+            play.Text = idle ? "&Jogar" : "Jogo em execução";
+            measure.Enabled = !idle && !benchmarkStart.HasValue && lastView != null &&
+                lastView.Last != null && (DateTime.UtcNow - lastView.Last.Time).TotalSeconds < 12;
+            if (idle)
+            {
+                var graphics = CurrentGraphics;
+                string issue = hardware == null ? "Conecte uma GPU AMD Radeon para iniciar." :
+                    LaunchPlan.Validate(runtimePath.Text.Trim(), gamePath.Text.Trim(), graphics, SelectedRuntime, verifyBuild: false);
+                play.Enabled = issue == null;
+                if (updateStatus) SetStatus(issue ?? "Tudo pronto para jogar.", issue != null);
+            }
+            else play.Enabled = false;
+        }
+
+        private static bool RuntimeActive()
+        {
+            foreach (string candidate in new[] { Installation.RuntimeFile, Installation.ExperimentalFile, "vodka-radeoncity-0.6.0.exe", "vodka-radeoncity-0.5.8.exe", "vodka-radeoncity-0.5.6.exe", "vodka-radeoncity-0.5.4.exe", "vodka-radeoncity-0.5.2.exe", "vodka-radeoncity-0.5.1.exe", "vodka-radeoncity-0.5.0.exe", "vodka-radeoncity-0.3.5.exe", "vodka-radeoncity-0.3.3.exe", "vodka-radeoncity-0.3.2.exe", "vodka-radeoncity-0.3.1.exe", "vodka-radeoncity-0.3.0.exe" })
+            {
+                var clients = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(candidate));
+                try { if (clients.Length > 0) return true; }
+                finally { foreach (Process client in clients) client.Dispose(); }
+            }
+            return false;
+        }
+
+        private void Play()
+        {
+            if (session != null || hardware == null || launching) return;
+            try
+            {
+                string directory = runtimePath.Text.Trim();
+                string game = gamePath.Text.Trim();
+                var graphics = CurrentGraphics;
+                string error = LaunchPlan.Validate(directory, game, graphics, SelectedRuntime);
+                if (error != null) { SetStatus(error, true); return; }
+                if (RuntimeActive()) { SetStatus("Feche a sessão do jogo que já está aberta.", true); return; }
+
+                launching = true;
+                play.Text = "Iniciando…";
+                play.Enabled = false;
+                SetStatus("Preparando a abertura de " + runtime.SelectedItem + ".", false);
+                play.Update();
+                status.Update();
+
+                LaunchPlan.PrepareRuntime(directory, SelectedRuntime);
+                SavePreferences();
+                var plan = LaunchPlan.Create(installation, graphics, installation.Preferences, hardware,
+                    profileGpu: profileGpu.Checked, compactBackoff: compactBackoff.Checked, standardAmd: standardAmd.Checked);
+                Directory.CreateDirectory(plan.EnvironmentVariables["LARP_CACHE_DIR"]);
+                Directory.CreateDirectory(plan.EnvironmentVariables["LARP_DATA_DIR"]);
+                session = GameSession.Start(plan, ActiveProfile, Installation.Logs,
+                    (code, detail) => BeginInvoke((Action)(() => FinishSession(code, detail))));
+                lastView = null;
+                benchmarkReported = false;
+                metrics.Text = "FPS —     Tempo de quadro —     VRAM —";
+                renderInfo.Text = "Aguardando resolução efetiva.";
+                startup.Text = "Preparando pipelines iniciais.";
+                result.Text = "Preparando a sessão. Entre na cidade antes de iniciar a medição.";
+                result.ForeColor = LauncherStyle.Text;
+                SetStatus("Iniciando " + runtime.SelectedItem + ". F9 exibe o painel do jogo.", false);
+            }
+            catch (IOException ex) { SetStatus("Falha ao abrir: " + ex.Message, true); }
+            catch (UnauthorizedAccessException ex) { SetStatus("Falha ao abrir: " + ex.Message, true); }
+            catch (Win32Exception ex) { SetStatus("Falha ao abrir: " + ex.Message, true); }
+            catch (ArgumentException ex) { SetStatus("Confira as pastas: " + ex.Message, true); }
+            catch (InvalidOperationException ex) { SetStatus("Falha ao iniciar o runtime: " + ex.Message, true); }
+            finally
+            {
+                if (launching)
+                {
+                    launching = false;
+                    RefreshControls(updateStatus: false);
+                }
+            }
+        }
+
+        private void SavePreferences()
+        {
+            var prefs = installation.Preferences;
+            prefs.Sherex = runtimePath.Text.Trim();
+            prefs.Game = gamePath.Text.Trim();
+            prefs.PresetIndex = presets.SelectedIndex;
+            prefs.RuntimeVariant = (int)SelectedRuntime;
+            prefs.FastPipelineStartup = fastPipelines.Checked;
+            prefs.SubmitAhead = submitAhead.Checked;
+            prefs.PacedTextureCompaction = pacedCompaction.Checked;
+            prefs.StandardAmd = standardAmd.Checked;
+            prefs.AdaptiveDetail30 = adaptive30.Checked;
+            prefs.Limit = limit.Checked;
+            prefs.Keyboard = keyboard.Checked;
+            prefs.RayTracingOff = rtOff.Checked;
+            installation.SavePreferences();
+        }
+
+        private void FinishSession(int exitCode, string detail)
+        {
+            if (benchmarkStart.HasValue)
+                result.Text = "Medição encerrada com a sessão. Inicie outro trajeto para medir 60 segundos.";
+            benchmarkStart = null;
+            session = null;
+            RefreshControls();
+            if (exitCode != 0) SetStatus("Runtime encerrou com código " + exitCode + ". Abra os logs para diagnosticar. " + detail, true);
+            else SetStatus("Sessão encerrada. Selecione um perfil para abrir novamente.", false);
+        }
+
+        private void BeginBenchmark()
+        {
+            if (session == null || benchmarkStart.HasValue) return;
+            benchmarkStart = DateTime.UtcNow.AddSeconds(8);
+            benchmarkEnd = benchmarkStart.Value.AddSeconds(60);
+            result.Text = "Volte ao jogo e prepare a rota. A medição começa em 8 segundos.";
+            RefreshControls();
+            WindowState = FormWindowState.Minimized;
+        }
+
+        private void UpdateSession()
+        {
+            if (session == null) return;
+            var now = DateTime.UtcNow;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                if (benchmarkStart.HasValue && now >= benchmarkEnd)
+                {
+                    lastView = session.Telemetry.Snapshot();
+                    SaveBenchmark();
+                }
+                return;
+            }
+
+            lastView = session.Telemetry.Snapshot();
+            var sample = lastView.Last;
+            if (sample != null)
+                metrics.Text = String.Format("{0} {1}     {2:0.0} ms/quadro     VRAM {3} MB",
+                    (now - sample.Time).TotalSeconds <= 12 ? sample.Fps.ToString("0.0") : "—",
+                    CurrentGraphics.HasGeneration || lastView.GenerationEnabled ? "FPS no log" : "FPS",
+                    sample.FrameMs, lastView.Budget == 0 ? "-" : lastView.Vram + " / " + (lastView.SystemBudget ?? lastView.Budget)) +
+                    (lastView.SystemBudget.HasValue ? " (DXGI)" : " (runtime)") +
+                    (lastView.DrawDistancePercent.HasValue ? "     Distância " + lastView.DrawDistancePercent + "%" : "");
+            if (lastView.WriteError) SetStatus("Falha ao gravar o log. Confira o espaço em disco.", true);
+            else if (sample != null)
+                SetStatus(lastView.GenerationEnabled ? "Geração ativa confirmada pelo runtime: " + lastView.GenerationBackend + "." :
+                    CurrentGraphics.HasGeneration ? "Geração solicitada. Aguardando confirmação em jogo." :
+                    lastView.ConfirmedNoGeneration ? "Geração de quadros desligada confirmada no log." : "Aguardando confirmação do modo de renderização.", false);
+
+            if (lastView.RenderSummary != null) renderInfo.Text = lastView.RenderSummary;
+            if (lastView.StartupSummary != null) startup.Text = lastView.StartupSummary;
+            if (!benchmarkReported && !benchmarkStart.HasValue)
+            {
+                if (lastView.LastTransition != null) result.Text = lastView.LastTransition.Summary;
+                else if (lastView.StartupSeconds.HasValue)
+                    result.Text = "Medir 60 segundos registra um trajeto. Use F7 no jogo ao ver a imagem estabilizar.";
+            }
+
+            if (benchmarkStart.HasValue)
+            {
+                if (now >= benchmarkEnd) SaveBenchmark();
+                else if (now < benchmarkStart.Value)
+                    result.Text = "Começando em " + Math.Ceiling((benchmarkStart.Value - now).TotalSeconds) + " s. Volte ao jogo.";
+                else result.Text = "Medindo trajeto em jogo · faltam " + Math.Ceiling((benchmarkEnd - now).TotalSeconds) + " s.";
+            }
+            RefreshControls();
+        }
+
+        private void SaveBenchmark()
+        {
+            var graphics = CurrentGraphics;
+            bool radeonRuntime = SelectedRuntime == RuntimeVariant.RadeonCity;
+            bool gpuCapture = radeonRuntime && profileGpu.Checked;
+            bool dense = radeonRuntime && graphics.DenseCity;
+            var bench = session.Telemetry.Evaluate(benchmarkStart.Value, benchmarkEnd, graphics.HasGeneration, limit.Checked, radeonRuntime);
+            benchmarkStart = null;
+            benchmarkReported = true;
+            string p95 = bench.WorstWindowP95.HasValue ? bench.WorstWindowP95.Value.ToString("0.0") + " ms" : "—";
+            string numbers = bench.SampleCount == 0 ? "Amostras de jogo insuficientes." :
+                String.Format("Mediana {0:0.0} FPS · pior janela {1:0.0} FPS · pior p95 {2}", bench.Median, bench.LowestWindowFps, p95);
+            if (bench.NativeConfirmed && !graphics.HasGeneration && bench.Over26Budget.HasValue && bench.FrameCount > 0)
+                numbers += String.Format(" · {0:0.0}% dos quadros abaixo de 26 FPS", 100.0 * bench.Over26Budget.Value / bench.FrameCount.Value);
+            string verdict = gpuCapture ? "Captura de etapas da GPU" : bench.Verdict;
+            result.Text = verdict + Environment.NewLine + numbers;
+            result.ForeColor = bench.Pass && !gpuCapture ? LauncherStyle.Good : LauncherStyle.Text;
+            var location = Path.Combine(Installation.Logs, Path.GetFileNameWithoutExtension(session.LogPath) +
+                "-trajeto-" + DateTime.Now.ToString("HHmmssfff", CultureInfo.InvariantCulture) + ".txt");
+            try
+            {
+                File.WriteAllText(location, String.Join(Environment.NewLine, new[] {
+                    verdict, numbers, "GPU: " + hardware.Label, "Perfil: " + ActiveProfile + " · " + graphics.Summary,
+                    lastView.RenderSummary ?? "Resolução efetiva indisponível nesta sessão.",
+                    "Runtime: " + runtime.SelectedItem,
+                    String.Format("Detalhe {0}% · Pedestres {1}% · Tráfego {2}%", graphics.DrawPercent, graphics.CrowdPercent, graphics.TrafficPercent),
+                    "Envio antecipado à GPU solicitado: " + (submitAhead.Checked && radeonRuntime && !dense ? "sim" : "não"),
+                    "Compactação de texturas: " + (dense ? "controlada pelo streaming da cidade" : pacedCompaction.Checked && radeonRuntime ? "em lotes" : "padrão"),
+                    "Carga inicial rápida: " + (fastPipelines.Checked && radeonRuntime ? "ligada" : "desligada"),
+                    "Ajuste de distância para 30 FPS: " + (adaptive30.Checked && limit.Checked && radeonRuntime && !dense ? "ligado" : "desligado"),
+                    lastView.StartupSummary ?? "Tempo de abertura indisponível nesta sessão.",
+                    "Cache na abertura" +
+                        (lastView.ManifestEntries.HasValue ? " · entradas no manifesto " + lastView.ManifestEntries : "") +
+                        (lastView.StartupQueueHandled.HasValue ? " · itens atendidos na fila " + lastView.StartupQueueHandled : "") +
+                        (lastView.PipelinesReused.HasValue ? " · antes da fila " + lastView.PipelinesReused : "") +
+                        (lastView.SkippedWithBlob.HasValue ? " · dispensados por blob " + lastView.SkippedWithBlob : "") +
+                        (lastView.SpeculativeDeferred.HasValue ? " · variações adiadas " + lastView.SpeculativeDeferred : "") +
+                        (lastView.UnseenGraphicsDeferred.HasValue ? " | pipelines gráficos adiados " + lastView.UnseenGraphicsDeferred : "") +
+                        (lastView.PipelineReplayMs.HasValue ? " | leitura da lista " + lastView.PipelineReplayMs + " ms" : ""),
+                    "Limite: " + (limit.Checked ? "30" : "60") + " FPS",
+                    "Ray tracing: " + (rtOff.Checked ? "desligado (experimental)" : "hardware"),
+                    "Geração de quadros desligada confirmada: " + (bench.NativeConfirmed ? "sim" : "incerto"),
+                    String.Format("Janelas em jogo {0} de {1} · janelas com menus ou carregamento excluídas {2}", bench.SampleCount, bench.Observed, bench.MenuWindows),
+                    "Pior média de uma janela da cidade: " + (bench.LowestWindowFps.HasValue ? bench.LowestWindowFps.Value.ToString("0.0") + " FPS" : "indisponível"),
+                    "Pior intervalo entre quadros: " + (bench.PeakIntervalUs.HasValue ? (bench.PeakIntervalUs.Value / 1000.0).ToString("0.000") + " ms" : "indisponível"),
+                    "Piso de 26 FPS nas janelas da cidade: " + (bench.NativeConfirmed && !graphics.HasGeneration && bench.Over26Budget.HasValue ?
+                        String.Format("{0} de {1} intervalos acima de 38,462 ms", bench.Over26Budget, bench.FrameCount) : "sem confirmação"),
+                    "Amostragem de 60 s com pelo menos 10 janelas de 1.000 comandos de desenho ou mais, ao longo de pelo menos 45 s.",
+                    limit.Checked ? "Meta com limite de 30 FPS. Mediana ≥29,7 FPS, menor média por janela ≥26 FPS e ≥90% das janelas com ≥29,5 FPS e p95 ≤38,5 ms. Até 5% dos intervalos podem passar de 38,462 ms." :
+                        "Meta de folga com limite de 60 FPS. Mediana ≥40 FPS.",
+                    "O relatório usa o maior p95 entre as janelas.",
+                    bench.WorkSummary == null ? "Atribuição por etapa indisponível neste runtime." :
+                        "Custos em " + bench.WorkWindows + " janelas" + Environment.NewLine + bench.WorkSummary,
+                    bench.WorstWorkSummary ?? "",
+                    gpuCapture ? "Os timestamps da captura podem alterar o tempo de quadro." : "",
+                    gpuCapture ? bench.GpuPassSummary ?? "Etapas da GPU indisponíveis nas janelas válidas da cidade." : "",
+                    "Os tempos de CPU, GPU e streaming podem ocorrer em paralelo.",
+                    lastView.FirstWorld == null ? "Primeira entrada no mundo sem marcador." : lastView.FirstWorld.Details,
+                    lastView.LastTransition == null || lastView.LastTransition.Kind == "first_world" ? "" : lastView.LastTransition.Details,
+                    "Log: " + Path.GetFileName(session.LogPath)
+                }), new UTF8Encoding(false));
+            }
+            catch (IOException ex) { result.Text += " · Falha ao salvar: " + ex.Message; }
+            catch (UnauthorizedAccessException ex) { result.Text += " · Falha ao salvar: " + ex.Message; }
+        }
+
+        private void OpenLogs()
+        {
+            try
+            {
+                Directory.CreateDirectory(Installation.Logs);
+                Process.Start(new ProcessStartInfo { FileName = Installation.Logs, UseShellExecute = true });
+            }
+            catch (IOException ex) { SetStatus(ex.Message, true); }
+            catch (UnauthorizedAccessException ex) { SetStatus(ex.Message, true); }
+            catch (Win32Exception ex) { SetStatus(ex.Message, true); }
+        }
+
+        private void SetStatus(string text, bool caution)
+        {
+            status.Text = text;
+            status.ForeColor = caution ? LauncherStyle.Caution : LauncherStyle.Muted;
+        }
+    }
+}
