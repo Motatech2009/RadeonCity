@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import time
 from zipfile import ZipFile
@@ -36,12 +36,16 @@ def verify_windows(path, version):
     with ZipFile(path) as package:
         if package.testzip() is not None:
             raise RuntimeError(f"ZIP corrompido: {path}")
-        names = set(package.namelist())
+        paths = [PurePosixPath(name.replace(chr(92), "/")) for name in package.namelist()]
+        if any(p.is_absolute() or ".." in p.parts for p in paths):
+            raise RuntimeError(f"Caminho inválido em {path}")
+        names = {str(p).casefold() for p in paths}
         required = {"RadeonCity.exe", "LEIA-PRIMEIRO.md", "RUNTIME/vodka-radeoncity-0.6.1.exe"}
         if version == "0.7.4":
             required.add("Montar-Portatil.ps1")
-        if any(path.stem + "/" + name not in names for name in required):
-            raise RuntimeError(f"Arquivos ausentes em {path}")
+        roots = {p.parent for p in paths if p.name.casefold() == "radeoncity.exe"}
+        if not any(all(str(root / name).casefold() in names for name in required) for root in roots):
+            raise RuntimeError(f"Arquivos ausentes em {path}: {sorted(required)}; executáveis: {sorted(map(str, roots))}")
         if any("lafy/" in p.lower() or p.lower().endswith("/game_scarlett_master.exe") for p in names):
             raise RuntimeError(f"Conteúdo externo no ZIP {path}")
 
@@ -68,7 +72,7 @@ def verify_assets(release, paths):
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != "refs/heads/publicacao/serie-07":
         raise RuntimeError("Repositório ou branch incorreto.")
-    source = os.environ["GITHUB_SHA"]
+    source = os.environ["RC_RELEASE_SOURCE"]
     if digest(LINUX) != "sha256:1ce9355a637f8c6fd577cb780cc033857cfb2733eb914a7b0ca146a7a8ddbb71":
         raise RuntimeError("O kit Linux não corresponde ao arquivo validado.")
     assets = {}
