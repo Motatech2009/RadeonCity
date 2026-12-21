@@ -1,0 +1,53 @@
+name: Publicar Radeon City 0.7
+on:
+  push:
+    branches:
+      - publicacao/serie-07
+permissions:
+  contents: read
+concurrency:
+  group: publicar-radeon-city-07
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.repository == 'Motatech2009/RadeonCity'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['0.7.0', '0.7.1', '0.7.2', '0.7.3', '0.7.4']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compilar, testar e empacotar
+        shell: powershell
+        env:
+          RC_VERSION: ${{ matrix.version }}
+        run: .\.github\radeoncity\build-windows.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.version }}
+          path: ${{ runner.temp }}/radeoncity-delivery/*.zip
+          if-no-files-found: error
+          retention-days: 7
+  publicar:
+    needs: windows
+    if: github.repository == 'Motatech2009/RadeonCity'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: windows-*
+          path: artifacts
+      - name: Verificar os arquivos e publicar releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/radeoncity/publicar.py
