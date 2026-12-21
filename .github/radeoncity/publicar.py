@@ -19,10 +19,6 @@ ORDER = ["0.7.0", "0.7.1", "0.7.2", "0.7.4", "0.7.3"]
 LINUX = Path("linux/RadeonCity_Linux_Experimental_Sherex_2.5.28.zip")
 
 
-def gh(*args):
-    return subprocess.check_output(["gh", *args], text=True).strip()
-
-
 def release_tag(version):
     return "v" + version + ("-portatil-teste" if version == "0.7.4" else "")
 
@@ -50,18 +46,37 @@ def verify_windows(path, version):
             raise RuntimeError(f"Conteúdo externo no ZIP {path}")
 
 
-def releases():
-    return json.loads(gh("api", f"repos/{REPO}/releases", "--paginate", "--slurp"))
+def api(method, endpoint, payload=None, archive=None):
+    command = ["gh", "api", "--method", method, "-H", "Cache-Control: no-cache", endpoint]
+    if payload is not None:
+        command += ["--input", "-"]
+    if archive is not None:
+        command += ["-H", "Content-Type: application/zip", "--input", str(archive)]
+    result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"GitHub {method} {endpoint}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
 
 
 def releases_by_tag():
-    return {r["tag_name"]: r for page in releases() for r in page}
+    result = api("GET", f"repos/{REPO}/releases?per_page=100")
+    return {release["tag_name"]: release for release in result}
+
+
+def upload(release, path):
+    from urllib.parse import quote
+    url = f"https://uploads.github.com/repos/{REPO}/releases/{int(release['id'])}/assets?name={quote(path.name)}"
+    asset = api("POST", url, archive=path)
+    if asset["name"] != path.name or asset["size"] != path.stat().st_size or asset["state"] != "uploaded":
+        raise RuntimeError(f"Upload incompleto de {path.name}")
+    print(f"Arquivo enviado: {path.name}", flush=True)
 
 
 def verify_assets(release, paths):
     expected = {p.name: (p.stat().st_size, digest(p)) for p in paths}
     for _ in range(8):
-        current = json.loads(gh("api", f"repos/{REPO}/releases/{release['id']}"))
+        current = api("GET", f"repos/{REPO}/releases/{int(release['id'])}")
         actual = {a["name"]: (a["size"], a.get("digest")) for a in current["assets"] if a["state"] == "uploaded"}
         if actual == expected:
             return
@@ -92,22 +107,29 @@ def main():
         release = existing.get(tag)
         if not release:
             subtitle = " · montagem portátil experimental" if version == "0.7.4" else ""
-            flags = ["--prerelease"] if version == "0.7.4" else []
-            gh("release", "create", tag, "--repo", REPO, "--target", source, "--draft", "--latest=false",
-               "--title", f"Radeon City {version}{subtitle}", "--notes-file",
-               f".github/radeoncity/notas/{version}.md", *flags)
-            release = releases_by_tag()[tag]
+            release = api("POST", f"repos/{REPO}/releases", {
+                "tag_name": tag, "target_commitish": source, "draft": True, "make_latest": "false",
+                "name": f"Radeon City {version}{subtitle}", "prerelease": version == "0.7.4",
+                "body": Path(f".github/radeoncity/notas/{version}.md").read_text(encoding="utf-8"),
+            })
+            if release.get("tag_name") != tag or not release.get("id"):
+                raise RuntimeError(f"O GitHub não retornou o ID do rascunho para {tag}.")
         if release["draft"]:
-            present = {a["name"] for a in release["assets"]}
-            for p in paths:
-                if p.name not in present:
-                    gh("release", "upload", tag, str(p), "--repo", REPO)
+            present = {asset["name"] for asset in release["assets"]}
+            for path in paths:
+                if path.name not in present:
+                    upload(release, path)
         verify_assets(release, paths)
+        existing[tag] = release
     for version in ORDER:
         tag = release_tag(version)
-        flags = ["--latest"] if tag == LATEST else ["--latest=false"]
-        print(gh("release", "edit", tag, "--repo", REPO, "--draft=false", *flags), flush=True)
-    stable = json.loads(gh("api", f"repos/{REPO}/releases/latest"))
+        release = existing[tag]
+        published = api("PATCH", f"repos/{REPO}/releases/{int(release['id'])}",
+                        {"draft": False, "make_latest": "true" if tag == LATEST else "false"})
+        if published.get("draft") or published.get("tag_name") != tag:
+            raise RuntimeError(f"A publicação de {tag} não foi confirmada.")
+        print(published["html_url"], flush=True)
+    stable = api("GET", f"repos/{REPO}/releases/latest")
     if stable["tag_name"] != LATEST:
         raise RuntimeError(f"A versão atual ficou em {stable['tag_name']}")
     print("Releases publicados. Versão atual: " + stable["html_url"], flush=True)
